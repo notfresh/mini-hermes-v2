@@ -16,21 +16,31 @@ Hermes 对应: agent/conversation_loop.py 的 run_conversation()
     LLMClient        → 发请求 + 重试 + 错误分类（complete 一行搞定）
     ToolRunner       → 执行工具 + 结果回填
     MessageStore     → 消息增删改查 + 压缩
+    StopSignal       → 用户喊停了吗？（协作式停止标志）
+    ProgressReporter → 跑太久自动汇报进度（后台 ticker 线程）
 
 设计原则（对应 Hermes AGENTS.md 的 "narrow waist"）：
   骨架不增删逻辑，只做编排；具体策略全部委托给模块。
   未来若要换实现（LangGraph / 并发工具 / 流式），改模块，不动骨架。
+
+2026-12-27 新增两项内核能力（用户体验关键）：
+  1. 进度汇报：任务超过 5 秒，自动向用户汇报执行过程和进度。
+     汇报由**后台线程**驱动（ProgressReporter），不是主循环检查点 ——
+     因为"卡住"恰恰发生在一次长请求里，主循环走不到下一个检查点。
+  2. 主动停止：宿主可从任意线程请求停止，循环在下一个检查点停下。
 """
 
 from __future__ import annotations
 
 import pathlib
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from llm_client import LLMClient, LLMError, normalize_assistant_message
 from loop_controller import LoopController
 from message_store import MessageStore
+from progress_reporter import DEFAULT_THRESHOLD_S, ProgressReporter
 from skill_registry import SkillRegistry
+from stop_signal import STOP_REASON, StopSignal
 from tool_runner import ToolRunner
 from turn_context import build_initial_messages, sanitize_user_message
 
@@ -45,6 +55,9 @@ class ConversationLoop:
         skills: 技能注册表（技能框架挂载点；None = 不启用技能框架）
         max_context_tokens: 触发压缩的 token 阈值
         verbose: 打印详细调试信息
+        on_progress: 进度回调。收到事件 dict（见 progress_reporter.py）。
+        progress_threshold_s: 超过多少秒开始汇报（默认 5）。
+        stop_signal: 停止标志。宿主持有它即可从别的线程 request()。
     """
 
     def __init__(
@@ -55,6 +68,9 @@ class ConversationLoop:
         skills: Optional[SkillRegistry] = None,
         max_context_tokens: int = 8000,
         verbose: bool = False,
+        on_progress: Optional[Callable[[dict], None]] = None,
+        progress_threshold_s: float = DEFAULT_THRESHOLD_S,
+        stop_signal: Optional[StopSignal] = None,
     ):
         self.llm = llm
         self.tools = tools
@@ -65,6 +81,24 @@ class ConversationLoop:
         self.max_context_tokens = max_context_tokens
         self.verbose = verbose
         self.stats = {"api_calls": 0, "tool_calls": 0, "compressions": 0}
+
+        # ── 停止标志（单一来源）────────────────────────────────────
+        # 三个消费者（controller / tool_runner / llm_client）共用同一个标志。
+        # 优先用宿主传进来的；没有就用 controller 自带的（保证 controller
+        # 和 tools 看到的是同一个 —— 不然停止会失效）。
+        self.stop_signal = stop_signal or getattr(self.controller, "stop_signal", None) or StopSignal()
+        # 把同一个标志分发给消费者（幂等，覆盖宿主自建 controller 的情况）
+        # 注意：只在对方**已有** stop_signal 属性时才覆盖 —— 假 LLM（测试替身）
+        # 可能压根没这个属性，硬塞会污染宿主自己的类。
+        for obj in (self.tools, self.llm, self.controller):
+            if hasattr(obj, "stop_signal"):
+                obj.stop_signal = self.stop_signal
+
+        # ── 进度汇报 ───────────────────────────────────────────────
+        # on_progress 是可选的 —— 不传就完全不启动 ticker（零开销）。
+        self.on_progress = on_progress
+        self.progress_threshold_s = progress_threshold_s
+        self.progress_reporter: Optional[ProgressReporter] = None
 
     # ── 对外唯一入口 ────────────────────────────────────────────────────
 
@@ -85,6 +119,9 @@ class ConversationLoop:
             {"final_response": str, "messages": [...], "api_calls": int,
              "tool_calls": int, "exit_reason": str, "error": str|None}
         """
+        # ── 进度汇报：起 ticker（不传 on_progress 就完全不起，零开销）──
+        self._start_progress()
+
         # ── 回合准备（只做一次）───────────────────────────────────────
         if initial_messages is not None:
             # 恢复 session：追加用户消息
@@ -113,43 +150,76 @@ class ConversationLoop:
         self.controller.reset()
 
         # ── 核心循环（骨架）───────────────────────────────────────────
-        while self.controller.should_continue():
-            self.controller.record_turn()
+        # try/finally：保证 ticker 一定被关掉（所有 return 路径都覆盖）。
+        try:
+            while self.controller.should_continue():
+                self.controller.record_turn()
+                self._report(turn=self.stats["api_calls"] + 1, phase="llm",
+                             current_action="正在思考下一步")
 
-            # 1. 发请求（重试/错误分类在 LLMClient 内部）
-            try:
-                response = self.llm.complete(
-                    messages.all(),
-                    tools=self.tools.schemas(),
-                )
-            except LLMError as e:
-                return self._error_result(messages, e)
+                # 1. 发请求（重试/错误分类在 LLMClient 内部）
+                try:
+                    response = self.llm.complete(
+                        messages.all(),
+                        tools=self.tools.schemas(),
+                    )
+                except LLMError as e:
+                    return self._error_result(messages, e)
 
-            self.stats["api_calls"] += 1
-            assistant = normalize_assistant_message(response.choices[0].message)
+                self.stats["api_calls"] += 1
+                assistant = normalize_assistant_message(response.choices[0].message)
 
-            # 2. 有工具调用 → 执行 → 回填 → 继续
-            if assistant.get("tool_calls"):
-                messages.append_assistant_with_tool_calls(assistant)
-                results = self.tools.execute_all(assistant["tool_calls"])
-                for r in results:
-                    messages.append(r)
-                self.stats["tool_calls"] += len(results)
+                # 2. 有工具调用 → 执行 → 回填 → 继续
+                if assistant.get("tool_calls"):
+                    messages.append_assistant_with_tool_calls(assistant)
+                    tool_names = [tc.get("function", {}).get("name", "?")
+                                  for tc in assistant["tool_calls"]]
+                    self._report(phase="tool", tool_calls=self.stats["tool_calls"],
+                                 current_action="正在调用工具 " + "、".join(tool_names[:3]))
+                    results = self.tools.execute_all(assistant["tool_calls"])
+                    for r in results:
+                        messages.append(r)
+                    self.stats["tool_calls"] += len(results)
 
-                # 3. 超长压缩（MessageStore 内部处理）
-                if messages.compress_if_needed(self.max_context_tokens):
-                    self.stats["compressions"] += 1
-                continue
+                    # 3. 超长压缩（MessageStore 内部处理）
+                    if messages.compress_if_needed(self.max_context_tokens):
+                        self.stats["compressions"] += 1
+                    continue
 
-            # 4. 没有工具调用 → 最终回答
-            #    先把 assistant 消息存进 messages —— 否则 result["messages"]
-            #    缺最后这条，宿主存回 session 后下一轮就丢了 agent 的回答
-            #    (多轮上下文只剩用户提问，agent 会"忘记"自己说过什么)。
-            messages.append(assistant)
-            return self._success_result(messages, assistant)
+                # 4. 没有工具调用 → 最终回答
+                #    先把 assistant 消息存进 messages —— 否则 result["messages"]
+                #    缺最后这条，宿主存回 session 后下一轮就丢了 agent 的回答
+                #    (多轮上下文只剩用户提问，agent 会"忘记"自己说过什么)。
+                messages.append(assistant)
+                return self._success_result(messages, assistant)
 
-        # 循环退出（预算/上限/中断）
-        return self._timeout_result(messages)
+            # 循环退出（预算/上限/中断/停止）
+            return self._timeout_result(messages)
+        finally:
+            self._stop_progress()
+
+    # ── 进度汇报（2026-12-27 新增）─────────────────────────────────────
+
+    def _start_progress(self) -> None:
+        """起进度 ticker（只在宿主传了 on_progress 时起 —— 零开销默认）。"""
+        if self.on_progress is None:
+            return
+        self.progress_reporter = ProgressReporter(
+            on_progress=self.on_progress,
+            threshold_s=self.progress_threshold_s,
+            is_stopped=self.stop_signal.is_requested,
+        ).start()
+
+    def _stop_progress(self) -> None:
+        """关 ticker（run() 的 finally 里调用）。"""
+        if self.progress_reporter is not None:
+            self.progress_reporter.stop()
+            self.progress_reporter = None
+
+    def _report(self, **kwargs) -> None:
+        """更新进度事实（主循环侧写，ticker 线程侧读）。"""
+        if self.progress_reporter is not None:
+            self.progress_reporter.update(**kwargs)
 
     # ── 技能框架：bootstrap 注入（宿主约定适配）──────────────────────────
 
@@ -195,25 +265,36 @@ class ConversationLoop:
             "tool_calls": self.stats["tool_calls"],
             "exit_reason": "completed",
             "error": None,
+            "stopped": False,
         }
 
     def _timeout_result(self, messages: MessageStore) -> dict:
         reason = self.controller.exit_reason() or "max_turns_reached"
+        # 用户主动停止 → 单独的 final_response（不是"达到上限"）
+        # 语义要诚实：被停了就是被停了，别装作跑完了。
+        if reason == STOP_REASON:
+            final = "（已被用户停止）"
+        else:
+            final = f"(达到上限：{reason}，未获得最终回复)"
         return {
-            "final_response": f"(达到上限：{reason}，未获得最终回复)",
+            "final_response": final,
             "messages": messages.snapshot(),
             "api_calls": self.stats["api_calls"],
             "tool_calls": self.stats["tool_calls"],
             "exit_reason": reason,
             "error": reason,
+            "stopped": reason == STOP_REASON,
         }
 
     def _error_result(self, messages: MessageStore, err: LLMError) -> dict:
+        # LLMError("stopped") 是"用户喊停"，不是真错误 —— 归到停止态。
+        stopped = err.category == "stopped"
         return {
-            "final_response": f"⚠️ {err}",
+            "final_response": ("（已被用户停止）" if stopped else f"⚠️ {err}"),
             "messages": messages.snapshot(),
             "api_calls": self.stats["api_calls"],
             "tool_calls": self.stats["tool_calls"],
-            "exit_reason": f"error:{err.category}",
-            "error": str(err),
+            "exit_reason": (STOP_REASON if stopped else f"error:{err.category}"),
+            "error": None if stopped else str(err),
+            "stopped": stopped,
         }
