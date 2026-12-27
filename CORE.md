@@ -30,7 +30,7 @@ while self.controller.should_continue():          # ① 还继续吗？→ LoopC
 所有防御（重试、退避、错误分类、凭证预检、权限校验……）都在主链**之外**——
 这也是为什么骨架能保持 30 行。
 
-## 2. 五模块：谁回答什么问题
+## 2. 模块：谁回答什么问题
 
 模块划分不是拍脑袋，每个模块都能在 Hermes 源码中找到一一对应的「原主」：
 
@@ -42,6 +42,47 @@ while self.controller.should_continue():          # ① 还继续吗？→ LoopC
 | `ToolRunner` | 工具结果是什么？查找/解析/防御/回填 | `tools/registry.py` + `agent/tool_executor.py` |
 | `MessageStore` | 消息放哪、太长怎么办？增删改查/压缩 | 循环内 messages 操作 |
 | `TurnContext` | 回合开始前准备什么？系统提示词/清洗/凭证预检 | `agent/turn_context.py` + `agent/prompt_builder.py` |
+| `StopSignal` | 用户喊停了吗？ | `agent.interrupt()`（per-thread interrupt flag） |
+| `ProgressReporter` | 跑太久了，现在到哪一步了？ | 生产环境的 progress/heartbeat 播报 |
+| `TaskRegistry` | 有哪些任务在跑？怎么喊停？ | 宿主的任务生命周期管理 |
+
+### 2.1 停止（StopSignal）
+
+**协作式停止** —— Python 无法安全杀掉一个正在跑的工具函数或一个飞行中的 HTTP 请求。
+所以"停止"= 置标志 + 在**下一个检查点**生效：
+
+```
+每轮循环开头（loop_controller.should_continue）
+每个工具执行之间（tool_runner.execute_all）
+每次退避等待期间（llm_client._maybe_retry → stop_signal.wait）
+```
+
+语义要诚实：已发出的请求收不回来，但**不会**再发起新的一轮 / 新的一次工具调用。
+
+关键设计：`LoopController.reset()` **不清** stop_signal —— 停止标志是**一次运行**的状态，
+不是一个**控制器**的状态。宿主每次任务建一个新的，停止才能精确对应某一次运行。
+
+### 2.2 进度汇报（ProgressReporter）
+
+任务超过阈值（默认 5 秒）自动向用户汇报执行过程和进度。
+
+**必须由后台线程驱动，不能用主循环检查点。** 因为"卡住"恰恰发生在一次长时间的网络请求里
+—— 一次 LLM 请求 30 秒，期间主循环**根本走不到**下一个检查点。用户干等 30 秒才收到第一条
+进度，正好是这个需求要解决的场景。
+
+内核只报**自己知道的事实**（轮次 / 工具调用数 / 耗时 / 当前动作），
+**措辞和展示归宿主** —— 内核是给多个宿主复用的，让它管文案会逼着每个宿主去适配内核的文案。
+
+### 2.3 任务登记表（TaskRegistry）
+
+让宿主能管住"正在跑的任务"：知道有哪些在跑、拉它们的进度、喊停它们。
+
+放内核而不是各宿主各写一份 —— **单一来源**。两个宿主都要这个能力，
+两份实现 = 两份要同步修的 bug。
+
+关键设计：`task_id` 由**客户端**生成。宿主的 ask 接口通常是阻塞的 ——
+响应回来之前前端拿不到任何 id，也就无法拉进度、无法喊停。
+让前端在发请求那一刻就带上 id，进度和停止才能在任务跑的过程中用上。
 
 ## 3. 蒸馏方法论：怎么从 5194 行里剥出 30 行
 
