@@ -174,7 +174,9 @@ class ConversationLoop:
                     messages.append_assistant_with_tool_calls(assistant)
                     tool_names = [tc.get("function", {}).get("name", "?")
                                   for tc in assistant["tool_calls"]]
-                    self._report(phase="tool", tool_calls=self.stats["tool_calls"],
+                    # 报**包含本批**的工具数 —— 报执行前的旧值会慢一拍
+                    self._report(phase="tool",
+                                 tool_calls=self.stats["tool_calls"] + len(tool_names),
                                  current_action="正在调用工具 " + "、".join(tool_names[:3]))
                     results = self.tools.execute_all(assistant["tool_calls"])
                     for r in results:
