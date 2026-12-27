@@ -187,8 +187,16 @@ class ToolRunner:
     注册表保持模块级（传承 V1），ToolRunner 提供面向循环的干净接口。
     """
 
-    def __init__(self, verbose: bool = False):
+    def __init__(self, verbose: bool = False, stop_signal=None):
+        """
+        Args:
+            verbose: 打印工具执行日志
+            stop_signal: 可选的 StopSignal（见 stop_signal.py）。
+                给了之后，execute_all 会在每个工具执行前检查停止标志。
+                None = 不支持停止（默认，保持向后兼容）。
+        """
         self.verbose = verbose
+        self.stop_signal = stop_signal
         # Plan Mode V2：守卫检查点（None = 不检查）。由 CLI 注入 plan_guard。
         self.guard = None
         # AgentIgnore：路径级权限校验（R/W/X，None = 不检查）。由 CLI 注入。
@@ -294,5 +302,20 @@ class ToolRunner:
 
         Hermes 对应: _execute_tool_calls()（串行）/
         _execute_tool_calls_concurrent()（并发）— 独立调用可并行。
+
+        停止支持（2026-12-27）：每个工具执行**之前**查一次停止标志。
+        用户点停止后，已经排队的工具不再执行 —— 剩下的用一条
+        "已被用户停止" 的观测回填（保持 tool_call ↔ tool 消息配对，
+        否则下一次请求会因为缺 tool_call_id 被 API 拒掉）。
         """
-        return [self.execute(tc) for tc in tool_calls]
+        results: list[dict] = []
+        for tc in tool_calls:
+            if self.stop_signal is not None and self.stop_signal.is_requested():
+                results.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", ""),
+                    "content": "已被用户停止，未执行该工具。",
+                })
+                continue
+            results.append(self.execute(tc))
+        return results

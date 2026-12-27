@@ -48,7 +48,15 @@ class LLMClient:
         retry_backoff: float = 1.0,   # 退避基数（秒），指数增长
         timeout: float = 60.0,
         verbose: bool = False,
+        stop_signal=None,
     ):
+        """
+        Args:
+            stop_signal: 可选的 StopSignal（见 stop_signal.py）。
+                给了之后：退避等待可被打断（用户喊停不用等睡完），
+                且停止后会立刻抛 LLMError("stopped")，不再重试。
+                None = 不支持停止（默认，保持向后兼容）。
+        """
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
@@ -56,6 +64,7 @@ class LLMClient:
         self.retry_backoff = retry_backoff
         self.timeout = timeout
         self.verbose = verbose
+        self.stop_signal = stop_signal
 
         self._client = openai.OpenAI(
             base_url=base_url,
@@ -83,6 +92,9 @@ class LLMClient:
         while True:
             attempt += 1
             self.stats["calls"] += 1
+            # 停止优先于一切：用户喊停了就不再发新请求
+            if self._stop_requested():
+                raise LLMError("stopped", "已被用户停止", retryable=False)
             try:
                 t0 = time.time()
                 resp = self._client.chat.completions.create(
@@ -111,10 +123,18 @@ class LLMClient:
 
     # ── 内部：重试决策 ──────────────────────────────────────────────────
 
+    def _stop_requested(self) -> bool:
+        """是否已被用户请求停止（没接 stop_signal 时永远 False）。"""
+        return bool(self.stop_signal is not None and self.stop_signal.is_requested())
+
     def _maybe_retry(self, category: str, exc: Exception, attempt: int, wait_extra: float = 0.0) -> None:
         """决定是否重试。重试则等待退避后 return（继续 while）；否则抛 LLMError。
 
         注意：这个方法永远不"返回"——要么等待后回到循环，要么抛异常。
+
+        停止支持（2026-12-27）：退避等待用 stop_signal.wait() ——
+        用户在退避睡到一半喊停，立刻醒来并抛 LLMError("stopped")，
+        而不是傻等完整个退避时长。
         """
         if attempt >= self.max_retries:
             raise LLMError(
@@ -126,7 +146,13 @@ class LLMClient:
         self.stats["retries"] += 1
         if self.verbose:
             print(f"  ⏳ {category}，{wait:.1f}s 后重试（{attempt}/{self.max_retries}）...")
-        time.sleep(wait)
+        if self.stop_signal is not None:
+            interrupted = self.stop_signal.wait(wait)
+        else:
+            time.sleep(wait)
+            interrupted = False
+        if interrupted:
+            raise LLMError("stopped", "已被用户停止", retryable=False)
         # 不 return —— 继续 while 循环
 
 
