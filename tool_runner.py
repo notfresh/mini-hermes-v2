@@ -187,13 +187,26 @@ class ToolRunner:
     注册表保持模块级（传承 V1），ToolRunner 提供面向循环的干净接口。
     """
 
-    def __init__(self, verbose: bool = False, stop_signal=None):
+    def __init__(self, verbose: bool = False, stop_signal=None,
+                 allowed_tools: list[str] | None = None):
         """
         Args:
             verbose: 打印工具执行日志
             stop_signal: 可选的 StopSignal（见 stop_signal.py）。
                 给了之后，execute_all 会在每个工具执行前检查停止标志。
                 None = 不支持停止（默认，保持向后兼容）。
+            allowed_tools: 可选的**工具白名单**（按本次请求过滤）。
+                None = 不过滤，发全部已注册工具（默认，保持向后兼容）。
+                给一个列表 = 只把名单里的工具 schema 发给 LLM，
+                且**执行时也拦**名单外的工具（模型硬编一个名字调不出来）。
+
+                为什么需要：工具注册表是**模块级全局**的 —— 所有宿主 import
+                时注册的工具会一起发给 LLM。但"这次聊天要不要联网搜索"
+                是**每次请求**决定的，不能靠注册/注销来切（并发请求会互相踩）。
+                所以过滤必须发生在"发给 LLM 之前"这一步，且是 per-instance 的。
+
+                用法：ToolRunner(allowed_tools=["git_log", "code_read"])
+                白名单 = None 时行为跟以前完全一样（向后兼容）。
         """
         self.verbose = verbose
         self.stop_signal = stop_signal
@@ -201,15 +214,32 @@ class ToolRunner:
         self.guard = None
         # AgentIgnore：路径级权限校验（R/W/X，None = 不检查）。由 CLI 注入。
         self.agent_ignore = None
+        # 工具白名单（None = 不过滤）
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+
+    def _is_allowed(self, name: str) -> bool:
+        """这个工具在本次请求里允许用吗？"""
+        if self.allowed_tools is None:
+            return True
+        return name in self.allowed_tools
 
     # ── 供循环/提示词使用的只读接口 ────────────────────────────────────
 
     def schemas(self) -> list[dict]:
-        """全部工具的 JSON Schema（发给 LLM 的 tools 参数）。"""
-        return list(_TOOL_SCHEMAS)
+        """全部工具的 JSON Schema（发给 LLM 的 tools 参数）。
+
+        **按 allowed_tools 过滤** —— 白名单外的工具根本不会出现在
+        发给 LLM 的 tools 数组里，模型看不到就不会乱调。
+        """
+        if self.allowed_tools is None:
+            return list(_TOOL_SCHEMAS)
+        return [s for s in _TOOL_SCHEMAS
+                if s.get("function", {}).get("name") in self.allowed_tools]
 
     def names(self) -> list[str]:
-        return sorted(_TOOL_REGISTRY.keys())
+        if self.allowed_tools is None:
+            return sorted(_TOOL_REGISTRY.keys())
+        return sorted(n for n in _TOOL_REGISTRY.keys() if n in self.allowed_tools)
 
     def summary(self) -> str:
         """生成工具摘要文本（供 system prompt 注入）。
@@ -253,6 +283,15 @@ class ToolRunner:
             content = f"错误：工具 '{fn_name}' 不存在。可用工具：{', '.join(self.names())}"
             if self.verbose:
                 print(f"  ⚠️  {content}")
+            return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+
+        # 工具白名单拦截 —— 即使模型硬编了一个白名单外的工具名，
+        # 也不能真的执行（schemas() 已经过滤了，但模型可能幻觉出名字）。
+        if not self._is_allowed(fn_name):
+            content = (f"错误：工具 '{fn_name}' 在本次请求中不可用。"
+                       f"可用工具：{', '.join(self.names())}")
+            if self.verbose:
+                print(f"  🚫 {content}")
             return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
 
         raw_args = tool_call["function"].get("arguments", "") or "{}"
